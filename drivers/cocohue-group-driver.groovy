@@ -17,6 +17,7 @@
  *  Last modified: 2026-10-11
  *
  *  Changelog:
+ *  v5.6.3  - Parse xy color from V2 eventstream as hue/saturation (colorMode RGB); honor mirek_valid; parse V1 xy as HS
  *  v5.6.2  - Fix initial state population for groups with V1-format IDs; debug logging fixes
  *  v5.6.1  - Fix error with flashOnce() command and others where [on: ...] not in command map
  *  v5.6    - Remove "reachable" (only applicable to individual devices)
@@ -85,7 +86,7 @@ import hubitat.scheduling.AsyncResponse
 @Field static final List<String> listKeysToIgnoreIfSSEEnabledAndNotFromBridge = ["on"]
 
 // "ct" or "hs" for now -- to be finalized later:
-@Field static final String xyParsingMode = "ct"
+@Field static final String xyParsingMode = "hs"
 
 metadata {
    definition(name: "CoCoHue Group", namespace: "RMoRobert", author: "Robert Morris", importUrl: "https://raw.githubusercontent.com/HubitatCommunity/CoCoHue/master/drivers/cocohue-group-driver.groovy") {
@@ -383,7 +384,9 @@ void createEventsFromMapV2(Map data) {
    if (logEnable == true) log.debug "createEventsFromMapV2($data)"
    String eventName, eventUnit, descriptionText
    def eventValue // could be String or number
-   Boolean hasCT = data.color_temperature?.mirek != null
+   // When the light is in xy (color) mode, the Bridge still reports a mirek (clamped to its range) but with
+   // mirek_valid: false, so treat that as no CT
+   Boolean hasCT = data.color_temperature?.mirek != null && data.color_temperature?.mirek_valid != false
    data.each { String key, value ->
       switch (key) {
          case "on":  // appears equivalent to any_on in group (which is already CoCoHue behavior, so good)
@@ -400,11 +403,14 @@ void createEventsFromMapV2(Map data) {
                doSendEvent(eventName, eventValue, eventUnit)
             }
             break
-         case "color": 
-            if (!hasCT) {
-               if (logEnable == true) log.debug "color received (presuming xy, no CT)"
-               // no point in doing this yet--but maybe if can convert XY/HS some day:
-               //parent.refreshBridgeWithDealay()
+         case "color":
+            if (!hasCT && value.xy?.x != null && value.xy?.y != null) {
+               if (logEnable == true) log.debug "color received (xy, no valid CT); converting to hue/saturation"
+               List<Integer> hs = convertXYToHS(value.xy.x as Double, value.xy.y as Double)
+               if (device.currentValue("hue") != hs[0]) doSendEvent("hue", hs[0], null)
+               if (device.currentValue("saturation") != hs[1]) doSendEvent("saturation", hs[1], null)
+               setGenericName(hs[0])
+               if (device.currentValue("colorMode") != "RGB") doSendEvent("colorMode", "RGB", null)
             }
             else {
                if (logEnable == true) log.debug "color received but also have CT, so assume CT parsing"
@@ -1132,6 +1138,29 @@ Integer getScaledRGBTransitionTime(String apiVersion = APIV1) {
 }
 
 // Hubiat-provided color/name mappings
+/**
+ * Converts CIE xy (as reported by the Hue Bridge V2 API) to Hubitat hue and saturation (each 0-100), using the
+ * wide-gamut conversion Philips documents for Hue. Brightness is handled separately (dimming), so Y is fixed at 1.
+ */
+List<Integer> convertXYToHS(Double x, Double y) {
+   if (y <= 0) return [0, 0]
+   Double z = 1.0 - x - y
+   Double bigY = 1.0
+   Double bigX = (bigY / y) * x
+   Double bigZ = (bigY / y) * z
+   Double r =  bigX * 1.656492 - bigY * 0.354851 - bigZ * 0.255038
+   Double g = -bigX * 0.707196 + bigY * 1.655397 + bigZ * 0.036152
+   Double b =  bigX * 0.051713 - bigY * 0.121364 + bigZ * 1.011530
+   List<Double> rgb = [r, g, b].collect { Double c ->
+      c = Math.max(c, 0.0d)
+      c <= 0.0031308d ? 12.92d * c : (1.0d + 0.055d) * Math.pow(c, (1.0d / 2.4d)) - 0.055d
+   }
+   Double maxC = rgb.max()
+   if (maxC > 1.0d) rgb = rgb.collect { it / maxC }
+   List hsv = hubitat.helper.ColorUtils.rgbToHSV(rgb.collect { Math.round(it * 255) as Integer })
+   return [Math.round(hsv[0] as Double) as Integer, Math.round(hsv[1] as Double) as Integer]
+}
+
 void setGenericName(hue) {
    String colorName
    hue = hue.toInteger()
