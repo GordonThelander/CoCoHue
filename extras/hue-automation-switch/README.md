@@ -1,7 +1,8 @@
 # Hue Automation Switch
 
 A Hubitat switch that turns one automation on the Hue bridge on or off, for example **Mimic presence**.
-On means the automation is enabled on the bridge, Off means it is disabled. The switch reads the
+On enables the automation on the bridge, Off disables it. For automations the Hue app starts with a play button,
+such as Mimic presence, On also starts it and Off stops it, and the switch shows on only while it is running. The switch reads the
 automation back from the bridge after each change and on Refresh, so it always shows what the bridge has.
 
 This is an add-on kept beside CoCoHue, not part of it. It uses the bridge key CoCoHue already holds.
