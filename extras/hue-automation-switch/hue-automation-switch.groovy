@@ -2,7 +2,8 @@
  * Hue Automation Switch
  *
  * A switch that enables or disables one automation (behavior instance) on a Philips Hue bridge,
- * for example "Mimic presence". On = automation enabled, Off = disabled. The switch reads the
+ * for example "Mimic presence". On = automation running (Mimic presence is enabled and started, as
+ * the Hue app's play button does), Off = stopped or disabled. The switch reads the
  * automation back after every change, and on Refresh.
  *
  * The bridge key is read once from the CoCoHue bridge app on this hub (its local statusJson), and
@@ -42,18 +43,32 @@ void refresh() {
     if (b) report(b)
 }
 
+/**
+ * Mimic presence (a "PM" automation, with a pm_state) runs only when started, as the Hue app's play button does:
+ * enabled alone leaves it "stopped". So for it On enables it and sends the start trigger, and Off sends stop; the
+ * switch follows whether it is running. Other automations (Wake up and the like) run while enabled.
+ */
 private void setEnabled(boolean want) {
     Map b = findAutomation()
     if (!b) return
-    Map r = bridge('PUT', "/clip/v2/resource/behavior_instance/${b.id}", [enabled: want])
+    String path = "/clip/v2/resource/behavior_instance/${b.id}"
+    Map r
+    if (isPm(b)) {
+        if (want && !b.enabled && bridge('PUT', path, [enabled: true]) == null) return
+        r = bridge('PUT', path, [trigger: [(want ? 'start' : 'stop'): [:]]])
+    } else r = bridge('PUT', path, [enabled: want])
     if (r == null) return
     Map after = bridgeGetOne(b.id as String)
-    report(after ?: b + [enabled: want])
+    report(after ?: b)
+    runIn(5, 'refresh')
 }
 
+private boolean isPm(Map b) { b?.state instanceof Map && b.state.containsKey('pm_state') }
+
 private void report(Map b) {
-    String sw = b.enabled ? 'on' : 'off'
-    if (device.currentValue('switch') != sw && logInfo != false) log.info "${device.displayName}: ${automationName} is ${b.enabled ? 'enabled' : 'disabled'}"
+    boolean running = isPm(b) ? (b.enabled && b.state.pm_state != 'stopped') : (b.enabled as boolean)
+    String sw = running ? 'on' : 'off'
+    if (device.currentValue('switch') != sw && logInfo != false) log.info "${device.displayName}: ${automationName} is ${running ? (isPm(b) ? 'running' : 'enabled') : (isPm(b) ? 'stopped' : 'disabled')}"
     sendEvent(name: 'switch', value: sw)
     sendEvent(name: 'automationStatus', value: (b.state?.pm_state ?: b.status ?: 'unknown') as String)
 }
