@@ -67,11 +67,17 @@ import groovy.transform.Field
 @Field static final Integer eventStreamReadTimeout = 0  // in seconds, zero disables timeout (was trying 3600)
 // Number of seconds to wait for START (or data) after connecting before considering the attempt failed and retrying:
 @Field static final Integer eventStreamConnectTimeout = 30
+@Field static final Integer eventStreamStartupDelay = 90
+@Field static final String eventStreamSupervisorSchedule = "37 */5 * ? * *"
 
 @Field static final Integer debugAutoDisableMinutes = 30
 
 @Field static final Object eventStreamStatusLock = new Object()
-@Field static Map<Long,Boolean> eventStreamOpenStatus = [:]  // key = bridge device idAsLong, value = true if connected
+@Field static Map<Long,Boolean> eventStreamOpenStatus = [:]
+// The unfinished end of an eventstream message, per bridge device. The hub can hand one large message (a scene changing
+// many lights at once) to parse() in two pieces; the first piece is kept here and joined to the next one, instead of
+// both being dropped and the lights' states going stale until the next poll.
+@Field static Map<Long,Map> eventStreamPartial = new java.util.concurrent.ConcurrentHashMap<Long,Map>()  // key = bridge device idAsLong, value = true if connected
 
 @Field static final Object bridgeCacheLock = new Object()
 @Field static Map<Long, Map> bridgeCache = [:] // key = bridge device idAsLong, value = `/resources` JSON/map from V2 API
@@ -120,9 +126,13 @@ void initialize() {
       log.debug "Debug logging will be automatically disabled in ${debugAutoDisableMinutes} minutes"
       runIn(debugAutoDisableMinutes*60, "debugOff")
    }
-   interfaces.eventStream.close()
-   doSendEvent("eventStreamStatus", "disconnected")
-   if (parent.getEventStreamEnabledSetting() == true) runIn(3, "connectEventStream")
+   disconnectEventStream()
+   state.eventStreamWanted = parent.getEventStreamEnabledSetting() == true
+   if (state.eventStreamWanted) {
+      state.eventStreamRecoveryAfter = now() + eventStreamStartupDelay * 1000L
+      schedule(eventStreamSupervisorSchedule, "eventStreamSupervise")
+      runIn(eventStreamStartupDelay, "reconnectEventStream")
+   }
 
 }
 
@@ -135,8 +145,11 @@ void connectEventStream() {
    if (logEnable) log.debug "connectEventStream()"
    if (parent.getEventStreamEnabledSetting() != true) {
       log.warn "Parent app is configured not to use EventStream. To reliably use this interface, enable this option in the app."
+      return
    }
    state.eventStreamWanted = true
+   schedule(eventStreamSupervisorSchedule, "eventStreamSupervise")
+   state.eventStreamRecoveryAfter = now() + (eventStreamConnectTimeout + 60) * 1000L
    try {
       Map<String,String> data = parent.getBridgeData()
       if (logEnable) {
@@ -164,6 +177,7 @@ void connectEventStream() {
 
 void reconnectEventStream(Boolean notIfAlreadyConnected = true) {
    if (logEnable) log.debug "reconnectEventStream(notIfAlreadyConnected=$notIfAlreadyConnected)"
+   if (state.eventStreamWanted == false) return
    if (device.currentValue("eventStreamStatus") == "connected" && notIfAlreadyConnected) {
       if (logEnable) log.debug "already connected; skipping reconnection"
    }   
@@ -188,12 +202,28 @@ private String maskApiKey(String key) {
 void disconnectEventStream() {
    if (logEnable) log.debug "disconnectEventStream()"
    state.eventStreamWanted = false
+   unschedule("connectEventStream")
    unschedule("reconnectEventStream")
+   unschedule("setEventStreamStatusToDisconnected")
+   unschedule("eventStreamSupervise")
    interfaces.eventStream.close()
+   synchronized(eventStreamStatusLock) {
+      eventStreamOpenStatus[device.idAsLong] = false
+   }
+   doSendEvent("eventStreamStatus", "disconnected")
+}
+
+void eventStreamSupervise() {
+   if (state.eventStreamWanted == false || parent.getEventStreamEnabledSetting() != true) return
+   if (device.currentValue("eventStreamStatus") == "connected") return
+   Long recoveryAfter = state.eventStreamRecoveryAfter as Long
+   if (recoveryAfter != null && now() < recoveryAfter) return
+   reconnectEventStream()
 }
 
 void eventStreamStatus(String message) {
    if (logEnable) log.debug "eventStreamStatus: $message"
+   if (state.eventStreamWanted == false) return
    if (message.startsWith("START:")) {
       setEventStreamStatusToConnected()
    }
@@ -207,6 +237,7 @@ void eventStreamStatus(String message) {
 }
 
 void setEventStreamStatusToConnected() {
+   if (state.eventStreamWanted == false || parent.getEventStreamEnabledSetting() != true) return
    synchronized(eventStreamStatusLock) {
       if (logEnable) log.debug "set eventStreamOpenStatus[${device.idAsLong}] to true (connected)"
       eventStreamOpenStatus[device.idAsLong] = true
@@ -236,6 +267,7 @@ void setEventStreamStatusToDisconnected() {
       state.connectionRetryTime = 5
    }
    if (logEnable) log.debug "Will attempt eventstream reconnection in ${state.connectionRetryTime} seconds"
+   state.eventStreamRecoveryAfter = now() + (state.connectionRetryTime + 60) * 1000L
    runIn(state.connectionRetryTime, "reconnectEventStream")
 }
 
@@ -253,10 +285,21 @@ Boolean getEventStreamOpenStatus() {
 // For Eventstream:
 void parse(String description) {
    if (logEnable) log.debug "parse: $description"
+   Long partialKey = device.idAsLong
+   Map pending = eventStreamPartial.remove(partialKey)
+   if (pending != null) {
+      if (now() - (pending.at as Long) < 10000L && !description.startsWith("id:") && !description.startsWith("data:")) {
+         description = (pending.text as String) + description
+      }
+      else {
+         log.warn "Dropped an incomplete eventstream message (${(pending.text as String).length()} characters); states refresh at the next poll"
+         pending = null
+      }
+   }
    List<String> messages = description.split("\n\n")
    setEventStreamStatusToConnected() // should help avoid spurious disconnect messages?
    if (logEnable) log.debug "messages (${messages.size()} total): $messages"
-   messages.each { String message -> 
+   messages.eachWithIndex { String message, int messageIndex -> 
       List<String> lines = message.split("\n")
       StringBuilder sbData = new StringBuilder()
       lines.each { String line ->
@@ -353,8 +396,15 @@ void parse(String description) {
                   }
                }
             } catch (Exception e) {
-               log.error "Error parsing eventstream data: ${getStackTrace(e)}"
-               log.error sbData.toString()
+               if (messageIndex == messages.size() - 1 && message.length() < 500000 && pending == null) {
+                  // Most likely cut short by the hub: keep it and join it to the next piece.
+                  eventStreamPartial[partialKey] = [text: message, at: now()]
+                  if (logEnable) log.debug "eventstream message incomplete (${message.length()} characters); waiting for the rest"
+               }
+               else {
+                  log.error "Error parsing eventstream data: ${getStackTrace(e)}"
+                  log.error sbData.toString()
+               }
             }
       } else {
          if (logEnable) log.trace "no data parsed from message: $message"
